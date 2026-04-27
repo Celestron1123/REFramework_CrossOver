@@ -1,7 +1,7 @@
 #include <algorithm>
 #include <spdlog/spdlog.h>
-#include <utility/Thread.hpp>
 #include <utility/Module.hpp>
+#include <utility/Thread.hpp>
 
 #include <openvr.h>
 
@@ -11,7 +11,19 @@
 
 #include "D3D11Hook.hpp"
 
+#include <dxgi.h>
+
 using namespace std;
+
+// Wine/CrossOver/Proton detection
+static bool is_wine() {
+    static int cached = -1;
+    if (cached == -1) {
+        auto ntdll = GetModuleHandleA("ntdll.dll");
+        cached = (ntdll && GetProcAddress(ntdll, "wine_get_version") != nullptr) ? 1 : 0;
+    }
+    return cached == 1;
+}
 
 static D3D11Hook* g_d3d11_hook = nullptr;
 
@@ -44,6 +56,20 @@ bool D3D11Hook::hook() {
     swap_chain_desc.BufferDesc.Scaling = DXGI_MODE_SCALING_UNSPECIFIED;
     swap_chain_desc.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
 
+    // --- CROSSOVER MAC FIX ---
+    // Explicitly fetch the D3DMetal adapter so the device creation doesn't crash on a nullptr.
+    ComPtr<IDXGIAdapter> adapter{};
+    if (is_wine()) {
+        ComPtr<IDXGIFactory> factory{};
+        if (SUCCEEDED(CreateDXGIFactory(__uuidof(IDXGIFactory), (void**)&factory))) {
+            factory->EnumAdapters(0, &adapter);
+            spdlog::info("[D3D11Hook] Wine detected. Explicitly enumerating IDXGIAdapter.");
+        }
+    }
+
+    auto driver_type = adapter ? D3D_DRIVER_TYPE_UNKNOWN : D3D_DRIVER_TYPE_HARDWARE;
+    // -------------------------
+
     const auto original_bytes = utility::get_original_bytes(&D3D11CreateDeviceAndSwapChain);
 
     // Temporarily unhook D3D11CreateDeviceAndSwapChain
@@ -55,23 +81,21 @@ bool D3D11Hook::hook() {
         std::vector<uint8_t> hooked_bytes(original_bytes->size());
         memcpy(hooked_bytes.data(), &D3D11CreateDeviceAndSwapChain, original_bytes->size());
 
-        ProtectionOverride protection_override{ &D3D11CreateDeviceAndSwapChain, original_bytes->size(), PAGE_EXECUTE_READWRITE };
+        ProtectionOverride protection_override{&D3D11CreateDeviceAndSwapChain, original_bytes->size(), PAGE_EXECUTE_READWRITE};
         memcpy(&D3D11CreateDeviceAndSwapChain, original_bytes->data(), original_bytes->size());
-        
-        if (FAILED(D3D11CreateDeviceAndSwapChain(nullptr, D3D_DRIVER_TYPE_NULL, nullptr, 0, &feature_level, 1, D3D11_SDK_VERSION,
-                &swap_chain_desc, &swap_chain, &device, nullptr, &context))) 
-        {
+
+        if (FAILED(D3D11CreateDeviceAndSwapChain(adapter.Get(), driver_type, nullptr, 0, &feature_level, 1, D3D11_SDK_VERSION,
+                &swap_chain_desc, &swap_chain, &device, nullptr, &context))) {
             spdlog::error("Failed to create D3D11 device");
             memcpy(&D3D11CreateDeviceAndSwapChain, hooked_bytes.data(), hooked_bytes.size());
             return false;
         }
-        
+
         spdlog::info("Restoring hooked bytes for D3D11CreateDeviceAndSwapChain");
         memcpy(&D3D11CreateDeviceAndSwapChain, hooked_bytes.data(), hooked_bytes.size());
     } else {
-        if (FAILED(D3D11CreateDeviceAndSwapChain(nullptr, D3D_DRIVER_TYPE_NULL, nullptr, 0, &feature_level, 1, D3D11_SDK_VERSION,
-                &swap_chain_desc, &swap_chain, &device, nullptr, &context))) 
-        {
+        if (FAILED(D3D11CreateDeviceAndSwapChain(adapter.Get(), driver_type, nullptr, 0, &feature_level, 1, D3D11_SDK_VERSION,
+                &swap_chain_desc, &swap_chain, &device, nullptr, &context))) {
             spdlog::error("Failed to create D3D11 device");
             return false;
         }
@@ -265,9 +289,9 @@ void WINAPI D3D11Hook::set_render_targets(
     auto d3d11 = g_d3d11_hook;
 
     if (dsv != nullptr) {
-        //auto obj_name = fmt::format("Depthstencil @ {:p}", (void*)d3d11->m_last_depthstencil_used.Get());
-        //d3d11->m_last_depthstencil_used->SetPrivateData(WKPDID_D3DDebugObjectName, obj_name.size(), obj_name.c_str());
-        //OutputDebugString(fmt::format("Depth stencil @ {:p} used", (void*)d3d11->m_last_depthstencil_used.Get()).c_str());
+        // auto obj_name = fmt::format("Depthstencil @ {:p}", (void*)d3d11->m_last_depthstencil_used.Get());
+        // d3d11->m_last_depthstencil_used->SetPrivateData(WKPDID_D3DDebugObjectName, obj_name.size(), obj_name.c_str());
+        // OutputDebugString(fmt::format("Depth stencil @ {:p} used", (void*)d3d11->m_last_depthstencil_used.Get()).c_str());
 
         D3D11_DEPTH_STENCIL_VIEW_DESC desc{};
         dsv->GetDesc(&desc);
@@ -275,9 +299,9 @@ void WINAPI D3D11Hook::set_render_targets(
         if (desc.Flags & D3D11_DSV_FLAG::D3D11_DSV_READ_ONLY_DEPTH) {
             dsv->GetResource((ID3D11Resource**)d3d11->m_last_depthstencil_used.GetAddressOf());
 
-            //OutputDebugString(fmt::format("Flags: {}", desc.Flags).c_str());
-            //OutputDebugString(fmt::format("Format: {}", desc.Format).c_str());
-            //OutputDebugString(fmt::format("ViewDimension: {}", desc.ViewDimension).c_str());   
+            // OutputDebugString(fmt::format("Flags: {}", desc.Flags).c_str());
+            // OutputDebugString(fmt::format("Format: {}", desc.Format).c_str());
+            // OutputDebugString(fmt::format("ViewDimension: {}", desc.ViewDimension).c_str());
         }
     }
 

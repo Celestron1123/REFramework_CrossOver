@@ -7,17 +7,31 @@
 #include <utility/Module.hpp>
 #include <utility/Thread.hpp>
 
-#include <sdk/GameIdentity.hpp>
 #include <safetyhook/allocator.hpp>
+#include <sdk/GameIdentity.hpp>
 
 // minhook, used for AllocateBuffer
 extern "C" {
 #include <../buffer.h>
 };
 
-#include "mods/IntegrityCheckBypass.hpp"
 #include "ExceptionHandler.hpp"
 #include "REFramework.hpp"
+#include "mods/IntegrityCheckBypass.hpp"
+
+// --- CROSSOVER MAC FIX ---
+// Wine/CrossOver/Proton detection
+static bool is_wine() {
+    static int cached = -1;
+    if (cached == -1) {
+        auto ntdll = GetModuleHandleA("ntdll.dll");
+        cached = (ntdll && GetProcAddress(ntdll, "wine_get_version") != nullptr) ? 1 : 0;
+    }
+    return cached == 1;
+}
+
+void startup_thread(HMODULE reframework_module);
+HMODULE g_this_module = NULL;
 
 HMODULE g_dinput = 0;
 decltype(DirectInput8Create)* g_original_dinput8_create = nullptr;
@@ -56,11 +70,18 @@ bool load_dinput8() {
 
 extern "C" {
 // DirectInput8Create wrapper for dinput8.dll
-__declspec(dllexport) HRESULT WINAPI
-    direct_input8_create(HINSTANCE hinst, DWORD dw_version, const IID& riidltf, LPVOID* ppv_out, LPUNKNOWN punk_outer) {
+__declspec(dllexport) HRESULT WINAPI direct_input8_create(
+    HINSTANCE hinst, DWORD dw_version, const IID& riidltf, LPVOID* ppv_out, LPUNKNOWN punk_outer) {
 // This needs to be done because when we include dinput.h in DInputHook,
 // It is a redefinition, so we assign an export by not using the original name
 #pragma comment(linker, "/EXPORT:DirectInput8Create=direct_input8_create")
+
+    // --- CROSSOVER MAC FIX ---
+    // Delay framework startup until the host process is fully initialized to avoid DllMain loader lock
+    if (is_wine()) {
+        static std::once_flag startup_flag;
+        std::call_once(startup_flag, []() { CreateThread(nullptr, 0, (LPTHREAD_START_ROUTINE)startup_thread, g_this_module, 0, nullptr); });
+    }
 
     // Reentrancy guard: overlays like EOS hook DirectInput8Create in the system DLL,
     // and their hook calls back into our export, causing infinite recursion / stack overflow.
@@ -118,6 +139,7 @@ void startup_thread(HMODULE reframework_module) {
 
 BOOL APIENTRY DllMain(HANDLE handle, DWORD reason, LPVOID reserved) {
     if (reason == DLL_PROCESS_ATTACH) {
+        g_this_module = (HMODULE)handle; // Cache the handle for the Mac fix
         REFramework::set_reframework_module((HMODULE)handle);
 
         const auto game = utility::get_executable();
@@ -146,7 +168,12 @@ BOOL APIENTRY DllMain(HANDLE handle, DWORD reason, LPVOID reserved) {
         IntegrityCheckBypass::hook_add_vectored_exception_handler();
         IntegrityCheckBypass::hook_rtl_exit_user_process();
 
-        CreateThread(nullptr, 0, (LPTHREAD_START_ROUTINE)startup_thread, handle, 0, nullptr);
+        // --- CROSSOVER MAC FIX ---
+        // Native Windows can safely spawn the thread here. Mac users skip this and
+        // spawn it in direct_input8_create to avoid a Loader Lock race condition.
+        if (!is_wine()) {
+            CreateThread(nullptr, 0, (LPTHREAD_START_ROUTINE)startup_thread, handle, 0, nullptr);
+        }
     }
 
     return TRUE;
